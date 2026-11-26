@@ -93,7 +93,7 @@ docker run -d -p 9001:8174 -v hongguo-data:/app/server/data ghcr.io/wenchuntech/
 | 搜索联想（下拉直拨） | ➖ | ✅ | `search/suggest/v`：≥2 字 300ms 防抖、键盘 ↑↓/Enter/Esc、输入法组合保护；命中剧集条目一键直进播放器（it00021hot 同款） |
 | 搜索分页 + 富字段 | ✅ | ✅ | passback/search_id 游标翻页；评分/播放量/热度标签；综合搜索 0 条时用联想剧集词条兜底 |
 | 分享链接 / 剧集 ID 解析 | ✅ | ✅ | 跟随 ≤5 跳 30x，多策略提取 series_id |
-| 在线播放（三级取源回退链） | ✅ | ✅ | 官网 Web → App 签名 → 旧 preload API |
+| 在线播放（三级取源回退链） | ✅ | ✅ | 官网 Web → App 单集接口（video_model/v1 + 便携签名器 thl-sign）→ video_tab → 旧 preload API；空响应逐级降级 |
 | 加密片源播放（CENC） | ✅ FFmpeg/worker 解密 | ✅ 纯 JS 解密落盘 | spade_a/contentKey 两种密钥派生 |
 | Range 拖动 / 流式播放 | ✅ 自定义协议 | ✅ `/media/:id` | 明文源透传 Range，加密源整集缓存后服务 |
 | 在线缓存（300MB LRU） | ✅ | ✅ | 解密产物暂存 `server/data/online-cache/` |
@@ -104,7 +104,7 @@ docker run -d -p 9001:8174 -v hongguo-data:/app/server/data ghcr.io/wenchuntech/
 | 倍速（点击 +0.25 循环 / 16 档精调） | ✅ | ✅ | |
 | 控件自动隐藏（1s 空闲 + screenX/Y 位移判定） | ✅ | ✅ | 含桌面端 3.0 的「鼠标回入原位置」修复 |
 | 快捷键（空格/←→/↑↓/A/S/D/F） | ✅ | ✅ | 同键位、同存储键、可自定义、冲突校验；均仅播放页在前台时响应 |
-| 单击画面暂停/播放 | ✅ | ✅ | 鼠标单击视频区域切换播放/暂停（单击延迟 250ms 判定，双击仍为全屏）；触屏点按仍为切换控件 |
+| 单击画面暂停/播放 | ✅ | ✅ | 鼠标单击视频区域切换播放/暂停（单击延迟 250ms 判定，双击仍为全屏）；触屏单击画面中央同样切换播放/暂停 |
 | 切页时的播放行为 | 后台继续播 | **离开播放页自动暂停** | Web 版按用户选择做了差异：切走暂停（保存进度），回来手动点播放继续 |
 | 弹幕（官方分时真弹幕） | ✅ | ✅ | SM3 签名移植；设备标识持久化保证子集稳定 |
 | 弹幕兜底（本集评论） | ✅ | ✅ | 官方弹幕失败时可在设置中切换 |
@@ -115,17 +115,21 @@ docker run -d -p 9001:8174 -v hongguo-data:/app/server/data ghcr.io/wenchuntech/
 | 我的剧库 | ✅ | ✅ | 服务端剧集档案，跨设备（同机）共享 |
 | 外观主题（浅色/深色/跟随系统） | ✅ | ✅ | 同设计 token（DESIGN.md） |
 | 移动端布局 | ➖ 桌面窗口 | ✅ | ≤980px 底部导航栏（播放页沉浸隐藏）、竖屏 9:16 舞台、横屏沉浸全宽、刘海屏安全区（safe-area） |
-| 触摸手势 | ➖ 鼠标/键盘 | ✅ | 点按切换控件；双击左右 ±10s；横滑快进/快退（实时预览位移与目标时间）；左半屏纵滑亮度、右半屏纵滑音量；长按 2 倍速松手恢复 |
+| 触摸手势 | ➖ 鼠标/键盘 | ✅ | 单击画面中央暂停/播放（左右侧单击显隐控件）；双击左右 ±10s、双击中央全屏；横滑快进/快退（实时预览位移与目标时间）；左半屏纵滑亮度、右半屏纵滑音量；长按 2 倍速松手恢复；指针捕获保证滑出边界手势不中断、多指触摸不串扰 |
 | 兼容模式（HEVC→H.264 转码） | ✅ FFmpeg | ❌ | 取源链已优先 H.264；HEVC-only 片源会提示失败 |
 | 本地下载 / 下载管理 / 合并 | ✅ | ❌ | 浏览器场景超出范围 |
 | 代理设置 / 隐身小窗 / 置顶 / 应用更新 | ✅ | ❌ | 桌面专属能力 |
 
 ## 播放链路说明
 
-1. **取源**（`server/lib/hongguo.ts`）：优先解析官网 `/player/{sid}/{vid}` SSR 页的
-   `VideoObject.contentUrl`（明文 MP4）；失败后走 App 签名接口（每请求合成设备标识、
-   `_rticket` 抖动避 branch 1、域名白名单校验、`fallback_api` 二次取址）；再失败走旧
-   `multi_video_model/preload` 接口。与桌面端一致，结果带 30s 缓存与 5 分钟 Web 源惩罚。
+1. **取源**（`server/lib/hongguo.ts` + `app-source.ts`）：优先解析官网 `/player/{sid}/{vid}`
+   SSR 页的 `VideoObject.contentUrl`（明文 MP4）；失败后走 App 签名接口——主路径为单集接口
+   `POST reading.snssdk.com/novel/player/video_model/v1/`（明文 JSON、注册设备身份、
+   `server/vendor/thl-sign.cjs` 便携签名器产出 x-helios/x-medusa；旧手工签名自 2026-11-25
+   起被上游以「HTTP 200 空响应」拒绝）；空响应依次降级到签名 video_tab GET、旧 player/v1
+   POST，再失败走旧 `multi_video_model/preload`。`fallback_api` 二次取址、域名白名单与
+   30s 缓存 / 5 分钟 Web 源惩罚保持不变。签名方案移植自 README 所列的
+   `sunnysky123/hongguo-web` v1.3.5（GPL-3.0）。
 2. **传输**（`server/lib/stream.ts`）：明文片源直接流式透传（Range 透传、UA/Referer 组装、
    错误页判定、Referer 切换重试、3 轮 × 候选流恢复）；加密片源（spade_a/contentKey）整集
    下载（上限 300MB）→ 纯 JS CENC-AES-CTR 解密 + moov 重建 → 落盘缓存后按 Range 服务。

@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { sm3 } from './sm3';
 import { signPlayer } from './playback-signature';
+import { signPlaybackV5 } from './thl-playback-sign';
 import { normalizeDownloadQuality, meetsDownloadQuality } from './download-quality';
 import { registerPlaybackDevice } from './playback-device';
 
@@ -23,6 +24,10 @@ const VIDEO_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/mult
 const VIDEO_HOST = new URL(VIDEO_API).hostname;
 // 上游恢复播放签名后（参考实现 6.6/6.9），video_tab 接口为首选线路
 const VIDEO_TAB_API = 'https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/';
+// 单集片源接口（主路径）：明文 JSON POST，响应 data.video_model 即本集模型。
+// 移植自 sunnysky123/hongguo-web v1.3.5（README 点名的 Web 参考实现）：
+// 2026-11-25 起旧签名链被判为「HTTP 200 + 0 字节」，单集接口配便携签名器可恢复。
+const SINGLE_MODEL_API = 'https://reading.snssdk.com/novel/player/video_model/v1/';
 const VIDEO_UA = 'com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)';
 const DEVICE: Record<string, string> = {
   ac: 'wifi', channel: 'update_64', aid: '8662', app_name: 'novelread',
@@ -476,6 +481,59 @@ function playbackRequest(payload: string, identity: { device_id: string; iid: st
   return { url, body, headers, method: videoId ? 'GET' : 'POST' };
 }
 
+/**
+ * 单集片源请求（主路径，sunnysky123/hongguo-web v1.3.5 同款）：
+ * 明文 JSON POST 到 reading.snssdk.com/novel/player/video_model/v1/，
+ * 设备档案用 73932 版本族并带 ts，签名头由便携签名器（thl-sign）产出。
+ * 响应 data.video_model 即本集模型（无 1004/vid 外层）。
+ */
+function playbackRequestSingle(vid: string, identity: { device_id: string; iid: string; cdid: string }) {
+  const now = Date.now();
+  const body = Buffer.from(JSON.stringify({
+    video_id: String(vid),
+    content_type: 1,
+    biz_param: {
+      detail_page_version: 0, device_level: 3, disable_digg_stat: false,
+      need_all_video_definition: true, need_mp4_align: false,
+      use_os_player: false, use_server_dns: false, video_platform: 1024,
+    },
+  }));
+  const values: Record<string, string> = {
+    ...VIDEO_TAB_DEVICE, iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
+    ts: String(Math.floor(now / 1000)),
+  };
+  const signed = signPlaybackV5(SINGLE_MODEL_API, values, body, now, identity);
+  const headers: Record<string, string> = {
+    'User-Agent': VIDEO_UA,
+    Accept: 'application/json; charset=utf-8,application/x-protobuf',
+    'x-xs-from-web': '0', 'x-ss-req-ticket': String(now), 'x-tt-request-tag': 't=0;n=0',
+    'sdk-version': '2', 'passport-sdk-version': '50561', 'x-vc-bdturing-sdk-version': '3.7.2.cn',
+    'x-tt-dt': '',
+    ...signed.headers,
+  };
+  return { url: signed.url, body, headers, method: 'POST' as const };
+}
+
+/**
+ * video_tab 恢复请求（空响应回退线路）：沿用 v5 便携签名器签名 GET，
+ * 只认本集模型（data.video_model_data[vid]），绝不拿别的分集顶替。
+ */
+function playbackRequestVideoTab(vid: string, identity: { device_id: string; iid: string; cdid: string }) {
+  const now = Date.now();
+  const values: Record<string, string> = {
+    ...VIDEO_TAB_DEVICE, iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
+    video_id: String(vid), video_id_type: '0', device_level: '1',
+    need_all_video_definition: '1', need_mp4_align: '0', use_os_player: '0',
+    video_platform: '1024', source: '0', from_video_id: '',
+  };
+  const signed = signPlaybackV5(VIDEO_TAB_API, values, null, now, identity);
+  const headers: Record<string, string> = {
+    'User-Agent': VIDEO_UA, 'Accept-Language': 'zh-CN,zh;q=0.9',
+    ...signed.headers,
+  };
+  return { url: signed.url, body: null, headers, method: 'GET' as const };
+}
+
 function parseFallback(value: unknown): string {
   if (typeof value === 'string') { const parsed = jsonBody(value); return parsed?.fallback_api || value; }
   if (Array.isArray(value)) return str(value[0]);
@@ -625,36 +683,60 @@ async function fetchAppPlayUrlFresh(vid: string, options: { quality?: string; al
   const deadline = Date.now() + 12000;
   const signal = AbortSignal.timeout(12000);
   let response: any;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    // 优先当前 video_tab 接口；仅空响应才降级一次旧 POST 接口。
-    const signed = playbackRequest(payload, identity, attempt ? '' : vid);
-    if (attempt) signed.headers.Connection = 'close';
+  let usedRoute = -1;
+  // 三级取源链（对齐 sunnysky123/hongguo-web v1.3.5）：
+  //   1) 单集接口 POST video_model/v1（明文 JSON + 便携签名器）—— 主路径；
+  //   2) 空响应 → 同一注册身份签名 GET video_tab（只认本集）；
+  //   3) 仍空 → 旧 player/v1 POST（551 Argus/Ladon 签名）。
+  const routes = [
+    () => playbackRequestSingle(vid, identity),
+    () => playbackRequestVideoTab(vid, identity),
+    () => { const req = playbackRequest(payload, identity, ''); req.headers.Connection = 'close'; return req; },
+  ];
+  for (let attempt = 0; attempt < routes.length; attempt++) {
+    const signed = routes[attempt]();
     try {
       response = await requestJson(signed.url, { method: signed.method, headers: signed.headers, body: signed.body }, deadline, signal);
+      usedRoute = attempt;
       break;
     } catch (error: any) {
-      if (attempt || error.code !== 'EMPTY_RESPONSE' || deadline - Date.now() < 1000) throw error;
-      // 冷却中的重注册必须仍允许用原身份做一次旧接口尝试。
+      // 只对「HTTP 200 空响应」逐级降级；业务拒绝/限流/网络错误照常上抛。
+      if (attempt >= routes.length - 1 || error.code !== 'EMPTY_RESPONSE' || deadline - Date.now() < 1000) throw error;
+      // 进入下一条线路前若时间允许，尝试刷新一次注册身份（冷却中的重注册失败保留旧身份）。
       if (deadline - Date.now() >= 8000) {
         try { identity = await registerPlaybackDevice(requestJson); }
         catch (registrationError: any) {
           if (registrationError?.code === 'DEVICE_REGISTRATION_FAILED'
             && ['BUSINESS_REJECTED', 'HTTP_403', 'HTTP_429'].includes(registrationError.registrationFailure)) throw registrationError;
-          /* 其他注册失败保留先前注册的身份走旧接口 */
+          /* 其他注册失败保留先前身份继续降级 */
         }
       }
       if (deadline - Date.now() < 1500) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await new Promise((resolve) => setTimeout(resolve, 600));
     }
   }
   if (Number(response.Code || response.code || 0) !== 0) {
     throw Object.assign(new Error('App 接口暂未提供本集播放信息'), { code: 'BUSINESS_REJECTED' });
   }
-  // video_tab 响应把模型放在 data.video_model_data 下，旧接口仍是 data 本身
-  const entries = response.data?.video_model_data ?? response.data;
-  const entry = entries?.[vid];
-  const model = typeof entry?.video_model === 'string' ? jsonBody(entry.video_model) : entry?.video_model;
-  if (!model || typeof model !== 'object' || Array.isArray(model)) throw Object.assign(new Error('App 接口未返回所选分集，已停止取址'), { code: entry?.video_model ? 'INVALID_RESPONSE' : 'MISSING_MODEL' });
+  // 三种响应形态提取本集模型，严格按本集 vid 匹配，绝不拿别的分集顶替：
+  //   - 单集接口(route 0)：data.video_model（本集，无外层）或字段摊在 data 下；
+  //   - video_tab(route 1)：data.video_model_data[vid].video_model；
+  //   - 旧 POST(route 2)：data[vid].video_model。
+  const data = response.data;
+  let model: any = null;
+  if (usedRoute === 0) {
+    // 单集接口：先认顶层模型；也可能把模型字段直接摊在 data 下。
+    if (data?.video_model) model = typeof data.video_model === 'string' ? jsonBody(data.video_model) : data.video_model;
+    if ((!model || typeof model !== 'object' || Array.isArray(model)) && data && (data.video_list || data.fallback_api)) model = data;
+  } else {
+    // video_tab / 旧 POST：只认本集 vid 条目，忽略顶层字段（避免取到别的分集）。
+    const entries = data?.video_model_data ?? data;
+    const entry = entries?.[vid];
+    model = typeof entry?.video_model === 'string' ? jsonBody(entry.video_model) : entry?.video_model;
+  }
+  if (!model || typeof model !== 'object' || Array.isArray(model)) {
+    throw Object.assign(new Error('App 接口未返回所选分集，已停止取址'), { code: 'MISSING_MODEL' });
+  }
   // video_list 内联在模型里（对象或数组均可）时直接解析，否则经 fallback_api 二段取片源
   const inline = model.video_list && typeof model.video_list === 'object' && Object.keys(model.video_list).length > 0;
   const readFallback = async () => {

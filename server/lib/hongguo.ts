@@ -529,12 +529,20 @@ export function sourceFailure(source: string, error?: unknown) {
   const status = Number((error as any)?.status || message.match(/HTTP\s+(\d{3})/)?.[1]);
   if (status >= 300 && status <= 599) return { source, code: `HTTP_${status}`, message: `请求失败（HTTP ${status}）` };
   if (code === 'SECURITY_BLOCKED' || code.startsWith('ERR_WEB_MEDIA_')) return { source, code: 'SECURITY_BLOCKED', message: '片源地址被安全校验阻止' };
+  // 以下细分移植自 jackotom/hongguo-drama 8.3 classifySourceFailure，
+  // 让「HTTP 200 空响应」与设备注册失败在诊断里有独立可识别的码。
+  if (code === 'EMPTY_RESPONSE' || /空响应/.test(message)) return { source, code: 'EMPTY_RESPONSE', message: '播放接口返回空响应，原因尚未确认' };
+  if (code === 'DEVICE_REGISTRATION_FAILED') {
+    const reason = String((error as any)?.registrationFailure || '');
+    const transient = /^(?:TIMEOUT|NETWORK_ERROR|HTTP_(?:408|5\d\d))$/.test(reason);
+    return { source, code, message: `匿名播放设备注册失败${transient ? '，请检查网络，10 秒后重试' : ''}` };
+  }
   if (['ECONNABORTED', 'ETIMEDOUT', 'TIMEOUT', 'TimeoutError'].includes(code) || /超时|timeout/i.test(message)) return { source, code: 'TIMEOUT', message: '请求超时' };
   if (['ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'ERR_NETWORK', 'ERR_CANCELED'].includes(code)) return { source, code: 'NETWORK_ERROR', message: '网络连接失败，请稍后重试' };
   if (code === 'PREVIEW_ONLY') return { source, code, message: '网页仅提供预览，未作为完整片源' };
   if (code === 'BUSINESS_REJECTED') return { source, code, message: '接口暂时拒绝本次请求' };
   if (code === 'MISSING_MODEL' || /未返回目录数据/.test(message)) return { source, code: 'MISSING_MODEL', message: '接口未返回本集片源模型' };
-  if (code === 'INVALID_RESPONSE' || /空响应|有效数据|目录数据不完整|JSON/.test(message)) return { source, code: 'INVALID_RESPONSE', message: '片源数据无法解析' };
+  if (code === 'INVALID_RESPONSE' || /有效数据|目录数据不完整|JSON/.test(message)) return { source, code: 'INVALID_RESPONSE', message: '片源数据无法解析' };
   return { source, code: 'NO_PLAYABLE_SOURCE', message: '暂未取得有效片源' };
 }
 

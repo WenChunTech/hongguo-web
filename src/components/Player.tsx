@@ -161,8 +161,14 @@ export function Player({ active = true, navigation, onNavigateHandled, onOpenBro
     setGestureOverlay(null);
   }, []);
 
-  // 换片源时清理手势状态
-  useEffect(() => { setGestureOverlay(null); gestureRef.current = null; }, [videoSrc]);
+  // 换片源时清理手势状态、待判定的点按定时器与残留的亮度滤镜（video 元素会被复用）
+  useEffect(() => {
+    setGestureOverlay(null);
+    gestureRef.current = null;
+    window.clearTimeout(tapTimerRef.current);
+    tapTimerRef.current = 0;
+    if (videoRef.current) videoRef.current.style.filter = '';
+  }, [videoSrc]);
   const [danmakuEnabled, setDanmakuEnabled] = useState(() => {
     try { return JSON.parse(window.localStorage.getItem('hongguo:danmaku-enabled') || 'true') !== false; } catch { return true; }
   });
@@ -599,7 +605,12 @@ export function Player({ active = true, navigation, onNavigateHandled, onOpenBro
     const video = videoRef.current;
     const stage = stageRef.current;
     if (!video || !stage || !videoSrc) return;
+    // 已有手势进行中（多指触摸）：忽略第二根手指，避免覆盖手势状态或残留长按定时器。
+    if (gestureRef.current) return;
     setTouchMode(true);
+    // 捕获指针：手指滑出舞台边界（尤其纵向调亮度/音量）仍能收到 move/up，
+    // 避免亮度/音量/seek 状态卡死在中间值。
+    try { stage.setPointerCapture(event.pointerId); } catch { /* 某些浏览器不支持时忽略 */ }
     const rect = stage.getBoundingClientRect();
     const x = event.clientX - rect.left;
     gestureRef.current = {
@@ -654,7 +665,8 @@ export function Player({ active = true, navigation, onNavigateHandled, onOpenBro
       const value = Math.max(0.25, Math.min(2, g.startValue + (-dy / rect.height) * 1.5));
       brightnessRef.current = value;
       video.style.filter = `brightness(${value.toFixed(2)})`;
-      setGestureOverlay({ kind: 'brightness', value: value / 2 });
+      // value 为亮度倍数（0.25~2）；100% 表示原始亮度，进度条按 value/2 归一。
+      setGestureOverlay({ kind: 'brightness', value });
     } else if (g.mode === 'volume') {
       const value = Math.max(0, Math.min(1, g.startValue + (-dy / rect.height) * 1.2));
       video.volume = value;
@@ -703,7 +715,9 @@ export function Player({ active = true, navigation, onNavigateHandled, onOpenBro
     }
     if (g.mode !== 'none') { setGestureOverlay(null); return; }
 
-    // 点按 / 双击
+    // 点按 / 双击（移动端触摸屏适配）
+    //   单击画面中央 → 暂停/播放（togglePlayPause 内部会短暂唤出控件）；
+    //   双击画面左侧/右侧 → 快退/快进 10 秒；双击中央 → 全屏。
     if (video && elapsed < 350 && moved < 12) {
       if (tapTimerRef.current) {
         window.clearTimeout(tapTimerRef.current);
@@ -718,9 +732,11 @@ export function Player({ active = true, navigation, onNavigateHandled, onOpenBro
           toggleFullscreen();
         }
       } else {
+        // 单击延迟 260ms 判定：窗口内出现第二次点按则按双击处理，不切换播放。
         tapTimerRef.current = window.setTimeout(() => {
           tapTimerRef.current = 0;
-          setControlsVisible((prev) => !prev);
+          if (g.side === 'center') togglePlayPause();
+          else setControlsVisible((prev) => !prev);
         }, 260);
       }
     }
@@ -893,7 +909,7 @@ export function Player({ active = true, navigation, onNavigateHandled, onOpenBro
               ) : gestureOverlay.kind === 'brightness' || gestureOverlay.kind === 'volume' ? (
                 <div className="gesture-vertical">
                   <span className="gesture-vertical-icon">{gestureOverlay.kind === 'brightness' ? '☀' : '🔊'}</span>
-                  <div className="gesture-bar"><div className="gesture-bar-fill" style={{ height: `${Math.round((gestureOverlay.value ?? 0) * 100)}%` }} /></div>
+                  <div className="gesture-bar"><div className="gesture-bar-fill" style={{ height: `${Math.round((gestureOverlay.kind === 'brightness' ? Math.min(1, (gestureOverlay.value ?? 0) / 2) : (gestureOverlay.value ?? 0)) * 100)}%` }} /></div>
                   <span className="gesture-vertical-value">{Math.round((gestureOverlay.value ?? 0) * 100)}%</span>
                 </div>
               ) : (

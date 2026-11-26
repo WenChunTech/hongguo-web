@@ -25,12 +25,18 @@ function isPrivateV6(address: string) {
   const lower = address.toLowerCase();
   if (lower === '::' || lower === '::1') return true;
   if (lower.startsWith('fe80') || lower.startsWith('fc') || lower.startsWith('fd')) return true;
-  if (/^2001:db8:/i.test(lower) || /^2001:0?0?0?0?:/i.test(lower) && /^2001::/i.test(lower)) return true;
+  if (/^2001:db8:/i.test(lower)) return true; // 文档保留地址
   if (/^2002:/i.test(lower)) return true; // 6to4 可能内嵌私网地址，按桌面端策略整体排除
   // ::ffff:x.y.z.w 映射地址
   const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
   if (mapped) return isPrivateV4(mapped[1]);
   return false;
+}
+
+/** Clash/代理的 Fake-IP 段（IPv4 198.18/19 + IPv6 2001:2::/32），请求会经代理到真实公网。 */
+function isFakeAddress(address: string) {
+  if (isIP(address) === 4) return /^198\.(18|19)\./.test(address);
+  return /^2001:2(?::|:[0-9a-f])/i.test(address);
 }
 
 export function isPublicAddress(address: string) {
@@ -67,8 +73,12 @@ export async function assertPublicHost(href: string) {
   try {
     const addresses = await dns.promises.lookup(host, { all: true });
     if (!addresses.length) throw blockedAddress();
-    const fakeOnly = addresses.every((item) => item.family === 4 && /^198\.(18|19)\./.test(item.address));
-    if (!fakeOnly && addresses.some((item) => !isPublicAddress(item.address))) throw blockedAddress();
+    // 本地代理（Clash/Surge 等）的 Fake-IP：IPv4 198.18/19 与 IPv6 2001:2:: 都
+    // 是虚拟地址，真实请求经代理隧道到达公网。只要没有任何"非 Fake-IP 的私网
+    // 地址"，就放行给后续 fetch（真实连接由代理解析）。对齐桌面端 Fake-IP 策略。
+    const hasRealPrivate = addresses.some((item) =>
+      !isFakeAddress(item.address) && !isPublicAddress(item.address));
+    if (hasRealPrivate) throw blockedAddress();
   } catch (error: any) {
     if (error?.code === 'ERR_WEB_MEDIA_ADDRESS') throw error;
     // 解析失败交给后续 fetch 报网络错误
