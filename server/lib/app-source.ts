@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { sm3 } from './sm3';
 import { signPlayer } from './playback-signature';
-import { signPlaybackV5 } from './thl-playback-sign';
+import { signPlaybackV5 } from './medusa-v5-sign';
 import { normalizeDownloadQuality, meetsDownloadQuality } from './download-quality';
 import { registerPlaybackDevice } from './playback-device';
 
@@ -482,9 +482,9 @@ function playbackRequest(payload: string, identity: { device_id: string; iid: st
 }
 
 /**
- * 单集片源请求（主路径，sunnysky123/hongguo-web v1.3.5 同款）：
+ * 单集片源请求（主路径，sunnysky123/hongguo-web v1.5.1 同款）：
  * 明文 JSON POST 到 reading.snssdk.com/novel/player/video_model/v1/，
- * 设备档案用 73932 版本族并带 ts，签名头由便携签名器（thl-sign）产出。
+ * 设备档案用 73932 版本族并带 ts，签名头由 medusa-v5 便携签名器产出。
  * 响应 data.video_model 即本集模型（无 1004/vid 外层）。
  */
 function playbackRequestSingle(vid: string, identity: { device_id: string; iid: string; cdid: string }) {
@@ -502,10 +502,11 @@ function playbackRequestSingle(vid: string, identity: { device_id: string; iid: 
     ...VIDEO_TAB_DEVICE, iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
     ts: String(Math.floor(now / 1000)),
   };
-  const signed = signPlaybackV5(SINGLE_MODEL_API, values, body, now, identity);
+  const signed = signPlaybackV5(SINGLE_MODEL_API, values, body, now);
   const headers: Record<string, string> = {
     'User-Agent': VIDEO_UA,
     Accept: 'application/json; charset=utf-8,application/x-protobuf',
+    'Content-Type': 'application/json; charset=UTF-8',
     'x-xs-from-web': '0', 'x-ss-req-ticket': String(now), 'x-tt-request-tag': 't=0;n=0',
     'sdk-version': '2', 'passport-sdk-version': '50561', 'x-vc-bdturing-sdk-version': '3.7.2.cn',
     'x-tt-dt': '',
@@ -515,7 +516,7 @@ function playbackRequestSingle(vid: string, identity: { device_id: string; iid: 
 }
 
 /**
- * video_tab 恢复请求（空响应回退线路）：沿用 v5 便携签名器签名 GET，
+ * video_tab 恢复请求（空响应回退线路）：沿用 medusa-v5 签名 GET，
  * 只认本集模型（data.video_model_data[vid]），绝不拿别的分集顶替。
  */
 function playbackRequestVideoTab(vid: string, identity: { device_id: string; iid: string; cdid: string }) {
@@ -526,7 +527,7 @@ function playbackRequestVideoTab(vid: string, identity: { device_id: string; iid
     need_all_video_definition: '1', need_mp4_align: '0', use_os_player: '0',
     video_platform: '1024', source: '0', from_video_id: '',
   };
-  const signed = signPlaybackV5(VIDEO_TAB_API, values, null, now, identity);
+  const signed = signPlaybackV5(VIDEO_TAB_API, values, null, now);
   const headers: Record<string, string> = {
     'User-Agent': VIDEO_UA, 'Accept-Language': 'zh-CN,zh;q=0.9',
     ...signed.headers,
@@ -862,4 +863,56 @@ function parseAppPlayModel(
         minimumPixels: Math.min(rows[0].width, rows[0].height),
       } : {}),
     });
+}
+
+/**
+ * App 剧集详情（选集列表）：移植自 sunnysky123/hongguo-web v1.5.1 的
+ * service/client.js fetchAppEpisodes。上游 multi_video_detail/preload/v1
+ * 已废弃（恒定 HTTP 200 + 0 字节），改用 video_detail/v1 + medusa-v5 签名，
+ * 并按参考实现依次尝试多个上游域名。
+ */
+const DETAIL_HOSTS = [
+  'https://reading.snssdk.com/novel/player/video_detail/v1/',
+  'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/',
+  'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_detail/v1/',
+  'https://api5-normal.fqnovel.com/novel/player/video_detail/v1/',
+];
+
+export async function fetchAppSeriesDetail(seriesId: string, contentType = 0): Promise<any> {
+  const identity = await registerPlaybackDevice(requestJson);
+  const body = Buffer.from(JSON.stringify({
+    series_id: String(seriesId),
+    ...(contentType > 0 ? { content_type: contentType } : {}),
+    biz_param: { video_id_type: 1, source: 5, detail_page_version: 0 },
+  }));
+  let lastError: any = null;
+  for (const base of DETAIL_HOSTS) {
+    const now = Date.now();
+    const values: Record<string, string> = {
+      ...VIDEO_TAB_DEVICE, iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
+      ts: String(Math.floor(now / 1000)),
+    };
+    const signed = signPlaybackV5(base, values, body, now);
+    const headers: Record<string, string> = {
+      'User-Agent': VIDEO_UA,
+      Accept: 'application/json; charset=utf-8,application/x-protobuf',
+      'Content-Type': 'application/json; charset=UTF-8',
+      'x-xs-from-web': '0', 'x-ss-req-ticket': String(now), 'x-tt-request-tag': 't=0;n=0',
+      'sdk-version': '2', 'passport-sdk-version': '50561', 'x-vc-bdturing-sdk-version': '3.7.2.cn',
+      'x-tt-dt': '',
+      ...signed.headers,
+    };
+    const deadline = Date.now() + 10000;
+    try {
+      const response = await requestJson(signed.url, { method: 'POST', headers, body }, deadline, AbortSignal.timeout(10000));
+      if (Number(response.Code || response.code || 0) === 0 && response.data) return response;
+      // 非零业务码按参考实现追加一次 content_type=1002 请求
+      if (contentType === 0) return await fetchAppSeriesDetail(seriesId, 1002);
+      throw Object.assign(new Error('App 详情接口业务拒绝'), { code: 'BUSINESS_REJECTED' });
+    } catch (error: any) {
+      lastError = error;
+      if (error.code === 'BUSINESS_REJECTED') throw error;
+    }
+  }
+  throw lastError;
 }

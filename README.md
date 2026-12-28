@@ -93,7 +93,7 @@ docker run -d -p 9001:8174 -v hongguo-data:/app/server/data ghcr.io/wenchuntech/
 | 搜索联想（下拉直拨） | ➖ | ✅ | `search/suggest/v`：≥2 字 300ms 防抖、键盘 ↑↓/Enter/Esc、输入法组合保护；命中剧集条目一键直进播放器（it00021hot 同款） |
 | 搜索分页 + 富字段 | ✅ | ✅ | passback/search_id 游标翻页；评分/播放量/热度标签；综合搜索 0 条时用联想剧集词条兜底 |
 | 分享链接 / 剧集 ID 解析 | ✅ | ✅ | 跟随 ≤5 跳 30x，多策略提取 series_id |
-| 在线播放（三级取源回退链） | ✅ | ✅ | 官网 Web → App 单集接口（video_model/v1 + 便携签名器 thl-sign）→ video_tab → 旧 preload API；空响应逐级降级 |
+| 在线播放（三级取源回退链） | ✅ | ✅ | 官网 Web → App 单集接口（video_model/v1 + medusa-v5 签名）→ video_tab → 旧 player/v1；空响应逐级降级 |
 | 加密片源播放（CENC） | ✅ FFmpeg/worker 解密 | ✅ 纯 JS 解密落盘 | spade_a/contentKey 两种密钥派生 |
 | Range 拖动 / 流式播放 | ✅ 自定义协议 | ✅ `/media/:id` | 明文源透传 Range，加密源整集缓存后服务 |
 | 在线缓存（300MB LRU） | ✅ | ✅ | 解密产物暂存 `server/data/online-cache/` |
@@ -125,11 +125,12 @@ docker run -d -p 9001:8174 -v hongguo-data:/app/server/data ghcr.io/wenchuntech/
 1. **取源**（`server/lib/hongguo.ts` + `app-source.ts`）：优先解析官网 `/player/{sid}/{vid}`
    SSR 页的 `VideoObject.contentUrl`（明文 MP4）；失败后走 App 签名接口——主路径为单集接口
    `POST reading.snssdk.com/novel/player/video_model/v1/`（明文 JSON、注册设备身份、
-   `server/vendor/thl-sign.cjs` 便携签名器产出 x-helios/x-medusa；旧手工签名自 2026-11-25
-   起被上游以「HTTP 200 空响应」拒绝）；空响应依次降级到签名 video_tab GET、旧 player/v1
-   POST，再失败走旧 `multi_video_model/preload`。`fallback_api` 二次取址、域名白名单与
-   30s 缓存 / 5 分钟 Web 源惩罚保持不变。签名方案移植自 README 所列的
-   `sunnysky123/hongguo-web` v1.3.5（GPL-3.0）。
+   `server/vendor/medusa-v5.cjs` 便携签名器产出 x-khronos/x-helios/x-medusa 三头；旧手工签名
+   自 2026-11-25、旧 thl-sign 自 2026-12-24 起被上游以「HTTP 200 空响应」拒绝）；空响应
+   依次降级到签名 video_tab GET、旧 player/v1 POST。选集列表走 `POST video_detail/v1/`
+   （同套签名；旧 `multi_video_detail/preload/v1` 已废弃）。`fallback_api` 二次取址、域名
+   白名单与 30s 缓存 / 5 分钟 Web 源惩罚保持不变。签名方案移植自 README 所列的
+   `sunnysky123/hongguo-web` v1.5.1（GPL-3.0）。
 2. **传输**（`server/lib/stream.ts`）：明文片源直接流式透传（Range 透传、UA/Referer 组装、
    错误页判定、Referer 切换重试、3 轮 × 候选流恢复）；加密片源（spade_a/contentKey）整集
    下载（上限 300MB）→ 纯 JS CENC-AES-CTR 解密 + moov 重建 → 落盘缓存后按 Range 服务。

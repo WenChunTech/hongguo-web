@@ -4,6 +4,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { normalizeDownloadQuality } from './download-quality';
+import { fetchAppSeriesDetail } from './app-source';
 import { isPublicMediaUrl, assertPublicHost, blockedAddress } from './web-media';
 import { readRouterData } from './catalog';
 import { normalizeCoverUrl } from './cover';
@@ -57,18 +58,6 @@ const HEADERS: Record<string, string> = {
   'Accept-Encoding': 'gzip',
   'Accept': 'application/json; charset=utf-8,application/x-protobuf',
   'Content-Type': 'application/json; charset=utf-8',
-};
-
-const DETAIL_BIZ_PARAM = {
-  detail_page_version: 0,
-  disable_digg_stat: false,
-  image_shrink_datas_str: 'W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjcyLCJzaHJpbmtfdHlwZSI6NH1d\n',
-  need_all_video_definition: false,
-  need_mp4_align: false,
-  screen_width_px: '900',
-  source: 7,
-  use_os_player: false,
-  use_server_dns: false,
 };
 
 const MODEL_BIZ_PARAM = {
@@ -383,35 +372,39 @@ export async function fetchEpisodeListFresh(seriesId: string) {
   } catch (error) {
     webError = error;
   }
-  const body = {
-    biz_param: DETAIL_BIZ_PARAM,
-    dr_scene: 'preload',
-    series_id: seriesId,
-  };
   let j: any;
   try {
-    j = await apiCall('/novel/player/multi_video_detail/preload/v1', body);
+    // 旧 multi_video_detail/preload/v1 已废弃（恒定 HTTP 200 + 0 字节）；
+    // 改用 video_detail/v1 + medusa-v5 签名，移植自 sunnysky123/hongguo-web v1.5.1。
+    j = await fetchAppSeriesDetail(seriesId);
   } catch (e: any) {
     throw new Error(`获取分集失败：官网数据源（${(webError as Error)?.message}），备用接口（${e?.message}）`);
   }
-  if (!j || j.code !== 0) {
+  if (!j || Number(j.code ?? j.Code ?? 0) !== 0) {
     throw new Error('detail API 失败: ' + JSON.stringify(j || {}).slice(0, 200));
   }
   const d = j.data || {};
-  const sid = Object.keys(d)[0];
-  if (!sid) throw new Error('未获取到剧集数据');
-  const vd = d[sid]?.video_data || {};
+  // video_detail/v1 返回 data.video_data；旧 preload 形态为 data[sid].video_data
+  const sid = Object.keys(d).find((key) => key !== 'video_data') || seriesId;
+  const vd = d.video_data || d[sid]?.video_data || {};
   const vl = vd.video_list || [];
-  const eps = vl.map((item: any) => ({
-    vid: String(item.vid),
-    vid_index: item.vid_index || 0,
-    title: item.title || '',
-    series_id: String(item.series_id || sid),
-    series_title: vd.series_title || '',
-    cover: normalizeCoverUrl(vd.series_cover || vd.cover_url || item.cover_url || ''),
-    // 分集时长（秒），来自上游 video_list[].duration，用于选集角标
-    ...(Number(item.duration) > 0 ? { duration: Number(item.duration) } : {}),
-  }));
+  const intro = typeof vd.series_intro === 'string' ? vd.series_intro.trim() : '';
+  const eps = vl.map((item: any) => {
+    let title = String(item.title || '').trim();
+    // 上游 video_list[].title 常重复存放全剧简介，与 series_intro 比对剔除
+    if (intro && (title === intro || intro.includes(title))) title = '';
+    if (title.length > 30) title = title.slice(0, 30);
+    return {
+      vid: String(item.vid),
+      vid_index: item.vid_index || 0,
+      title,
+      series_id: String(item.series_id || sid),
+      series_title: vd.series_title || '',
+      cover: normalizeCoverUrl(vd.series_cover || vd.cover_url || item.cover_url || item.cover || ''),
+      // 分集时长（秒），来自上游 video_list[].duration，用于选集角标
+      ...(Number(item.duration) > 0 ? { duration: Number(item.duration) } : {}),
+    };
+  });
   if (!eps.length) throw new Error('备用接口分集列表为空');
   eps.sort((a: any, b: any) => a.vid_index - b.vid_index);
   return {
